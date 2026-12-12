@@ -1,0 +1,12 @@
+# Rust build artifacts & packaged binaries (built automatically via GitHub Actions)
+/target/
+/dist/
+**/*.rs.bk
+*.pdb
+*.log
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
