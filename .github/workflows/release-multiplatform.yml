@@ -22,10 +22,10 @@ jobs:
           - os: windows-latest
             target: aarch64-pc-windows-msvc
             artifact: WinShade-Windows-arm64
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             artifact: WinShade-macOS-AppleSilicon
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
             artifact: WinShade-macOS-Intel
           - os: ubuntu-24.04
