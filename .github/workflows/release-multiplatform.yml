@@ -6,8 +6,12 @@ on:
       - 'v*'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
+    name: ${{ matrix.artifact }}
     strategy:
       fail-fast: false
       matrix:
@@ -21,7 +25,7 @@ jobs:
           - os: macos-14
             target: aarch64-apple-darwin
             artifact: WinShade-macOS-AppleSilicon
-          - os: macos-13
+          - os: macos-14
             target: x86_64-apple-darwin
             artifact: WinShade-macOS-Intel
           - os: ubuntu-24.04
@@ -42,7 +46,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libx11-dev libxfixes-dev libxrandr-dev libxss-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
+          sudo apt-get install -y pkg-config libx11-dev libxfixes-dev libxrandr-dev libxss-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
 
       - name: Build release binary (fat LTO)
         run: cargo build --release --target ${{ matrix.target }}
@@ -57,21 +61,23 @@ jobs:
       - name: Package macOS .app bundle
         if: runner.os == 'macOS'
         run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if [ -z "$VER" ] || [ "$VER" = "main" ]; then VER="2.2.0"; fi
           mkdir -p release_out
           APP="release_out/WinShade.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           cp "target/${{ matrix.target }}/release/winshade" "$APP/Contents/MacOS/WinShade"
           chmod +x "$APP/Contents/MacOS/WinShade"
           cp assets/WinShade.icns "$APP/Contents/Resources/WinShade.icns"
-          cat > "$APP/Contents/Info.plist" << 'EOF'
+          cat > "$APP/Contents/Info.plist" << EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0"><dict>
             <key>CFBundleName</key><string>WinShade</string>
             <key>CFBundleDisplayName</key><string>WinShade 幕隐</string>
             <key>CFBundleIdentifier</key><string>com.winshade.rust</string>
-            <key>CFBundleVersion</key><string>2.1.0</string>
-            <key>CFBundleShortVersionString</key><string>2.1.0</string>
+            <key>CFBundleVersion</key><string>${VER}</string>
+            <key>CFBundleShortVersionString</key><string>${VER}</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleExecutable</key><string>WinShade</string>
             <key>CFBundleIconFile</key><string>WinShade.icns</string>
@@ -105,3 +111,61 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           path: release_out/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist_release
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd dist_release
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > release_notes.md << 'EOF'
+          ## WinShade 幕隐 · 极速原生多平台发行版
+
+          ### ✨ 本版本核心亮点
+          - **远程桌面 & 截图工具透明隐身（硬件级捕获豁免）**
+            - **Windows 11 / 10 (2004+)**：基于 DWM `SetWindowDisplayAffinity` (`WDA_EXCLUDEFROMCAPTURE`)，仅在本机物理显示器呈现暗色遮罩，ToDesk、向日葵、RustDesk、Parsec、RDP、Snipaste、微信截图、OBS 等工具捕获画面完全无遮罩（默认开启，可在「显示与防窥」页实时切换）。
+            - **macOS**：基于 AppKit `NSWindowSharingNone` 豁免系统截屏与屏幕共享。
+            - **Linux**：界面清晰显示当前桌面合成器捕获兼容性状态。
+          - **紧急退出逻辑重塑 & Studio 磨砂玻璃悬浮胶囊 HUD**
+            - **防误触智能范围**：默认仅在遮罩启用时监听长按 `ESC`，日常在游戏/编辑器中按住 `ESC` 不会误退。
+            - **自定义时长**：支持 `3 秒` / `5 秒（默认）` / `8 秒` 三档长按逃生时长。
+            - **丝滑反馈动效**：`0.38s` 静默宽限窗、渐显上浮、松手回弹渐隐，以及触发后的翡翠绿 `✓` 确认与遮罩平滑清除。
+            - **高颜值 Studio 悬浮胶囊 HUD**：跨 Windows / macOS / Linux 三端一致的磨砂玻璃胶囊、冰青→琥珀→翡翠发光彗星进度环、立体 `ESC` 键帽、居中读秒与按需懒加载中文字体（`--minimized` 后台待机私有内存仍保持 ~2 MB），并在「热键与安全」提供**一键预览浮窗效果**按钮。
+
+          ### 📦 发行包说明
+          - `WinShade-Windows-x64.exe` — Windows 11 / 10 (`x64`) 单文件绿色版
+          - `WinShade-Windows-arm64.exe` — Windows 11 (`ARM64`) 单文件绿色版
+          - `WinShade-macOS-AppleSilicon.zip` — macOS (`Apple Silicon M1/M2/M3/M4`) `.app` 应用包
+          - `WinShade-macOS-Intel.zip` — macOS (`Intel x64`) `.app` 应用包
+          - `WinShade-Linux-x64.tar.gz` — Linux (`x64`, X11 / XWayland / Wayland) 发行包
+          - `SHA256SUMS.txt` — 全部发行包 SHA-256 校验值
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist_release/* --clobber
+            gh release edit "$TAG" --title "WinShade 幕隐 ${TAG}" --notes-file release_notes.md
+          else
+            gh release create "$TAG" dist_release/* \
+              --title "WinShade 幕隐 ${TAG}" \
+              --notes-file release_notes.md \
+              --latest
+          fi

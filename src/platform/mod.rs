@@ -26,11 +26,13 @@ pub enum BackendCommand {
     EnableFade,
     DisableFade,
     ActivatePrivacyBlackout,
-    /// Triggered whenever slider concentration, tint, mode, or monitor target changes
+    /// Triggered whenever slider concentration, tint, mode, capture-exclusion, or monitor target changes
     SyncSettings {
         #[allow(dead_code)]
         rebind_hotkeys: bool,
     },
+    /// Triggers a non-destructive 2.7s live visual preview of the Studio Emergency Exit HUD pill
+    PreviewEscHud,
     Shutdown,
 }
 
@@ -46,6 +48,8 @@ pub struct SharedEngineState {
     pub main_window_visible: AtomicBool,
     pub exit_requested: AtomicBool,
     pub esc_hook_ready: AtomicBool,
+    /// True when OS hardware-level capture exclusion (`WDA_EXCLUDEFROMCAPTURE` / `NSWindowSharingNone`) is actively applied
+    pub capture_exclusion_active: AtomicBool,
     /// Enabled automatically on pure Wayland desktops without X11/XWayland so egui viewports render the overlay seamlessly
     pub uses_viewport_overlay_fallback: AtomicBool,
 
@@ -71,6 +75,7 @@ impl SharedEngineState {
             main_window_visible: AtomicBool::new(true),
             exit_requested: AtomicBool::new(false),
             esc_hook_ready: AtomicBool::new(false),
+            capture_exclusion_active: AtomicBool::new(false),
             uses_viewport_overlay_fallback: AtomicBool::new(false),
             live_opacity_bits: AtomicU32::new(0.0_f32.to_bits()),
             live_r_bits: AtomicU32::new(rgb[0].to_bits()),
@@ -208,115 +213,6 @@ pub fn render_spotlight_buffer(
                 let lut_idx = ((d2 * 1023) / r2) as usize;
                 buf[row_offset + (x as usize)] = lut[lut_idx];
             }
-        }
-    }
-}
-
-/// Cross-platform antialiased SDF floating HUD pill renderer (`0xAARRGGBB` premultiplied little-endian BGRA).
-/// Used identically by Windows `UpdateLayeredWindow`, macOS `CGImage`, and Linux X11 32-bit ARGB `XPutImage`!
-pub fn render_hud_pill_buffer(
-    buf: &mut [u32],
-    w: i32,
-    h: i32,
-    progress_arc: Option<f32>,
-    bar_pct: Option<f32>,
-) {
-    if w <= 0 || h <= 0 || buf.len() < (w as usize * h as usize) {
-        return;
-    }
-    buf.fill(0);
-
-    let hw = w as f32 * 0.5;
-    let hh = h as f32 * 0.5;
-    let r_pill = 22.0_f32;
-
-    for y in 0..h {
-        let fy = y as f32 + 0.5;
-        for x in 0..w {
-            let fx = x as f32 + 0.5;
-            let qx = (fx - hw).abs() - (hw - r_pill - 2.0);
-            let qy = (fy - hh).abs() - (hh - r_pill - 2.0);
-            let d = (qx.max(0.0).hypot(qy.max(0.0)) + qx.min(qy).min(0.0)) - r_pill;
-            if d > 1.0 {
-                continue;
-            }
-
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            let mut r = 18.0_f32;
-            let mut g = 24.0_f32;
-            let mut b = 36.0_f32;
-            let a = 236.0 * cov;
-
-            let border = (1.0 - (d + 0.6).abs()).clamp(0.0, 1.0);
-            if border > 0.01 {
-                r += 65.0 * border;
-                g += 155.0 * border;
-                b += 215.0 * border;
-            }
-
-            // Left circular progress ring
-            let rcx = 30.0_f32;
-            let rcy = hh;
-            let dx = fx - rcx;
-            let dy = fy - rcy;
-            let dist = dx.hypot(dy);
-            let ring_band = (1.6 - (dist - 13.5).abs()).clamp(0.0, 1.0);
-            if ring_band > 0.01 {
-                r = r * (1.0 - ring_band * 0.35) + 255.0 * (ring_band * 0.35);
-                g = g * (1.0 - ring_band * 0.35) + 255.0 * (ring_band * 0.35);
-                b = b * (1.0 - ring_band * 0.35) + 255.0 * (ring_band * 0.35);
-
-                if let Some(prog) = progress_arc {
-                    let mut ang = dy.atan2(dx) + std::f32::consts::FRAC_PI_2;
-                    if ang < 0.0 {
-                        ang += std::f32::consts::TAU;
-                    }
-                    let frac = ang / std::f32::consts::TAU;
-                    if frac <= prog {
-                        r = 96.0;
-                        g = 205.0;
-                        b = 255.0;
-                    }
-                }
-            }
-            if dist < 4.2 {
-                let dot = (4.2 - dist).clamp(0.0, 1.0);
-                r = r * (1.0 - dot) + 96.0 * dot;
-                g = g * (1.0 - dot) + 205.0 * dot;
-                b = b * (1.0 - dot) + 255.0 * dot;
-            }
-
-            // Right level/progress bar
-            let bar_x0 = 58.0;
-            let bar_x1 = (w - 22) as f32;
-            let fill_frac = progress_arc
-                .or(bar_pct.map(|p| (p / 100.0).clamp(0.0, 1.0)))
-                .unwrap_or(0.0);
-            if fx >= bar_x0 && fx <= bar_x1 && (fy - hh).abs() <= 3.2 {
-                let bar_cov = (3.2 - (fy - hh).abs()).clamp(0.0, 1.0);
-                let frac_x = (fx - bar_x0) / (bar_x1 - bar_x0);
-                if frac_x <= fill_frac {
-                    let col = if progress_arc.is_some() {
-                        [52.0, 211.0, 153.0]
-                    } else {
-                        [96.0, 205.0, 255.0]
-                    };
-                    r = r * (1.0 - bar_cov) + col[0] * bar_cov;
-                    g = g * (1.0 - bar_cov) + col[1] * bar_cov;
-                    b = b * (1.0 - bar_cov) + col[2] * bar_cov;
-                } else {
-                    r = r * (1.0 - bar_cov * 0.25) + 255.0 * (bar_cov * 0.25);
-                    g = g * (1.0 - bar_cov * 0.25) + 255.0 * (bar_cov * 0.25);
-                    b = b * (1.0 - bar_cov * 0.25) + 255.0 * (bar_cov * 0.25);
-                }
-            }
-
-            let af = (a / 255.0).clamp(0.0, 1.0);
-            let au = a.round().clamp(0.0, 255.0) as u32;
-            let pr = (r.clamp(0.0, 255.0) * af).round() as u32;
-            let pg = (g.clamp(0.0, 255.0) * af).round() as u32;
-            let pb = (b.clamp(0.0, 255.0) * af).round() as u32;
-            buf[(y * w + x) as usize] = (au << 24) | (pr << 16) | (pg << 8) | pb;
         }
     }
 }

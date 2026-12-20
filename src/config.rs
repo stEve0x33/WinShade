@@ -304,7 +304,14 @@ pub struct AppSettings {
 
     pub block_input_in_privacy_lock: bool,
     pub exempt_control_window: bool,
+    /// When true (default), excludes overlay & HUD windows from remote desktop apps (ToDesk/Sunlogin/Parsec/RustDesk/RDP)
+    /// and screenshot/recording tools (Snipaste/WeChat/Snipping Tool/OBS) while keeping the mask visible on physical displays.
+    pub exclude_from_capture: bool,
     pub esc_action: EscHoldAction,
+    /// Hold ESC duration in seconds (3, 5, or 8 seconds; default 5s)
+    pub esc_hold_seconds: u32,
+    /// When true (default), holding ESC only triggers emergency escape while the screen mask is active (prevents accidental exits in games/editors)
+    pub esc_only_when_active: bool,
     pub show_esc_countdown_hud: bool,
     pub show_shortcut_osd: bool,
 
@@ -332,7 +339,10 @@ impl Default for AppSettings {
             monitor_target: MonitorScope::AllMonitors,
             block_input_in_privacy_lock: true,
             exempt_control_window: false,
+            exclude_from_capture: true,
             esc_action: EscHoldAction::ExitApplication,
+            esc_hold_seconds: 5,
+            esc_only_when_active: true,
             show_esc_countdown_hud: true,
             show_shortcut_osd: true,
             minimize_to_tray_on_close: true,
@@ -372,6 +382,7 @@ impl AppSettings {
         self.concentration_fade_ms = self.concentration_fade_ms.clamp(0, 1200);
         self.spotlight_radius = self.spotlight_radius.clamp(110, 620);
         self.idle_auto_enable_minutes = self.idle_auto_enable_minutes.min(120);
+        self.esc_hold_seconds = self.esc_hold_seconds.clamp(2, 10);
     }
 
     pub fn config_dir() -> PathBuf {

@@ -5,11 +5,11 @@ use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Instant;
 
 use crate::animator::SmoothMaskAnimator;
-use crate::config::{AppSettings, EscHoldAction, HotkeyAction, HotkeyBinding, MaskMode, MonitorScope, TintPreset};
-use crate::platform::{build_spotlight_lut, render_hud_pill_buffer, render_spotlight_buffer, BackendCommand, MonitorDesc, SharedEngineState};
+use crate::config::{AppSettings, HotkeyAction, HotkeyBinding, MaskMode, MonitorScope, TintPreset};
+use crate::hud::{render_studio_hud, HudAndEmergencyController, HudFrame, HUD_HEIGHT, HUD_WIDTH};
+use crate::platform::{build_spotlight_lut, render_spotlight_buffer, BackendCommand, MonitorDesc, SharedEngineState};
 
 type HWND = isize;
 type HINSTANCE = isize;
@@ -101,9 +101,11 @@ const TPM_BOTTOMALIGN: u32 = 0x0020;
 const MF_STRING: u32 = 0x0000;
 const MF_SEPARATOR: u32 = 0x0800;
 
+const WDA_NONE: u32 = 0x0000_0000;
+const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
+
 const TIMER_ANIM_ID: usize = 1;
 const TIMER_WATCHDOG_ID: usize = 2;
-const TIMER_HUD_HIDE_ID: usize = 3;
 
 const HKEY_CURRENT_USER: HKEY = -2147483647i32 as isize;
 const KEY_READ: u32 = 0x20019;
@@ -265,6 +267,8 @@ extern "system" {
     fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
     fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
     fn SetLayeredWindowAttributes(hwnd: HWND, crKey: u32, bAlpha: u8, dwFlags: u32) -> BOOL;
+    fn SetWindowDisplayAffinity(hWnd: HWND, dwAffinity: u32) -> BOOL;
+    fn GetWindowDisplayAffinity(hWnd: HWND, pdwAffinity: *mut u32) -> BOOL;
     fn UpdateLayeredWindow(
         hWnd: HWND,
         hdcDst: HDC,
@@ -702,20 +706,48 @@ unsafe fn create_tray_hicon() -> HICON {
     0
 }
 
-unsafe fn render_hud_pill(
-    hwnd: HWND,
-    dib: &mut DibSurface,
-    primary: &MonitorDesc,
-    progress_arc: Option<f32>,
-    bar_pct: Option<f32>,
+unsafe fn apply_capture_affinity_all(
+    slots: &[NativeMonitorSlot],
+    hud_hwnd: HWND,
+    exclude_from_capture: bool,
+    state: &Arc<SharedEngineState>,
 ) {
+    let affinity = if exclude_from_capture {
+        WDA_EXCLUDEFROMCAPTURE
+    } else {
+        WDA_NONE
+    };
+    let mut verified_excluded = false;
+    for slot in slots {
+        if slot.uniform_hwnd != 0 {
+            let ok = SetWindowDisplayAffinity(slot.uniform_hwnd, affinity) != 0;
+            if ok && exclude_from_capture {
+                let mut current: u32 = 0;
+                if GetWindowDisplayAffinity(slot.uniform_hwnd, &mut current) != 0 && current == WDA_EXCLUDEFROMCAPTURE {
+                    verified_excluded = true;
+                }
+            }
+        }
+        if slot.spotlight_hwnd != 0 {
+            let _ = SetWindowDisplayAffinity(slot.spotlight_hwnd, affinity);
+        }
+    }
+    if hud_hwnd != 0 {
+        let _ = SetWindowDisplayAffinity(hud_hwnd, affinity);
+    }
+    state
+        .capture_exclusion_active
+        .store(exclude_from_capture && verified_excluded, Ordering::Relaxed);
+}
+
+unsafe fn present_hud_frame(hwnd: HWND, dib: &mut DibSurface, primary: &MonitorDesc, frame: &HudFrame) {
     let w = dib.width;
     let h = dib.height;
-    render_hud_pill_buffer(dib.slice_mut(), w, h, progress_arc, bar_pct);
+    render_studio_hud(dib.slice_mut(), frame);
 
     let pos = POINT {
         x: primary.x + (primary.width - w) / 2,
-        y: primary.y + primary.height - h - 96,
+        y: primary.y + primary.height - h - 68,
     };
     let sz = SIZE { cx: w, cy: h };
     let src_pt = POINT { x: 0, y: 0 };
@@ -781,10 +813,23 @@ unsafe fn run_win32_thread(state: Arc<SharedEngineState>, rx: mpsc::Receiver<Bac
     let msg_hwnd = CreateWindowExW(0, msg_cls.as_ptr(), to_wide("WinShadeMsg").as_ptr(), 0, 0, 0, 0, 0, 0, 0, hinst, null());
     MSG_HWND.store(msg_hwnd, Ordering::Relaxed);
 
-    // Floating HUD window
+    // Floating Studio HUD window (404x98 with soft ambient shadow)
     let hud_ex = (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST) as u32;
-    let hud_hwnd = CreateWindowExW(hud_ex, overlay_cls.as_ptr(), to_wide("").as_ptr(), WS_POPUP, 0, 0, 260, 52, 0, 0, hinst, null());
-    let mut hud_dib = DibSurface::new(260, 52);
+    let hud_hwnd = CreateWindowExW(
+        hud_ex,
+        overlay_cls.as_ptr(),
+        to_wide("").as_ptr(),
+        WS_POPUP,
+        0,
+        0,
+        HUD_WIDTH,
+        HUD_HEIGHT,
+        0,
+        0,
+        hinst,
+        null(),
+    );
+    let mut hud_dib = DibSurface::new(HUD_WIDTH, HUD_HEIGHT);
 
     // Low-level keyboard hook for ESC
     let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, hinst, 0);
@@ -795,7 +840,7 @@ unsafe fn run_win32_thread(state: Arc<SharedEngineState>, rx: mpsc::Receiver<Bac
     let mut nid = build_nid(msg_hwnd, tray_icon, "WinShade 幕隐 · 待命就绪");
     Shell_NotifyIconW(NIM_ADD, &nid);
 
-    // Initial monitors & hotkeys
+    // Initial monitors, capture affinity & hotkeys
     let mut slots: Vec<NativeMonitorSlot> = enumerate_monitors()
         .into_iter()
         .map(|d| NativeMonitorSlot::create(hinst, &overlay_cls, d))
@@ -803,17 +848,17 @@ unsafe fn run_win32_thread(state: Arc<SharedEngineState>, rx: mpsc::Receiver<Bac
     sync_monitor_list(&state, &slots);
 
     let init_cfg = state.settings.lock().unwrap().clone();
+    apply_capture_affinity_all(&slots, hud_hwnd, init_cfg.exclude_from_capture, &state);
     register_all_hotkeys(msg_hwnd, &state, &init_cfg);
 
     let mut animator = SmoothMaskAnimator::new(init_cfg.tint.rgb_f32(), init_cfg.spotlight_radius as f32);
+    let mut hud_ctrl = HudAndEmergencyController::new();
     let mut spotlight_lut = [0u32; 1024];
     let mut anim_timer_active = false;
+    let mut hud_visible_now = false;
     let mut enabled_by_idle = false;
-    let mut esc_down_since: Option<Instant> = None;
-    let mut esc_triggered_for_hold = false;
-    let mut esc_hud_shown = false;
 
-    // 50ms lightweight watchdog for dual-engine ESC 5s check, tray clicks & idle auto-dim
+    // 45ms lightweight watchdog for dual-engine ESC check, tray clicks & idle auto-dim
     SetTimer(msg_hwnd, TIMER_WATCHDOG_ID, 45, 0);
 
     let mut msg: MSG = zeroed();
@@ -830,9 +875,9 @@ unsafe fn run_win32_thread(state: Arc<SharedEngineState>, rx: mpsc::Receiver<Bac
             ensure_anim_timer(msg_hwnd, &mut anim_timer_active, true);
         }
 
-        // 2. Handle Hotkeys
+        // 2. Handle Hotkeys & Display changes
         if msg.message == WM_HOTKEY && !state.is_recording_shortcut.load(Ordering::Relaxed) {
-            handle_hotkey_id(msg.wParam as i32, msg_hwnd, hud_hwnd, hud_dib.as_mut(), &slots, &state, &mut animator);
+            handle_hotkey_id(msg.wParam as i32, &state, &mut animator, &mut hud_ctrl);
             ensure_anim_timer(msg_hwnd, &mut anim_timer_active, true);
         } else if msg.message == WM_DISPLAYCHANGE {
             for s in &mut slots {
@@ -843,12 +888,9 @@ unsafe fn run_win32_thread(state: Arc<SharedEngineState>, rx: mpsc::Receiver<Bac
                 .map(|d| NativeMonitorSlot::create(hinst, &overlay_cls, d))
                 .collect();
             sync_monitor_list(&state, &slots);
+            let ex_cap = state.settings.lock().unwrap().exclude_from_capture;
+            apply_capture_affinity_all(&slots, hud_hwnd, ex_cap, &state);
             ensure_anim_timer(msg_hwnd, &mut anim_timer_active, true);
-        } else if msg.message == WM_TIMER && msg.wParam == TIMER_HUD_HIDE_ID {
-            KillTimer(msg_hwnd, TIMER_HUD_HIDE_ID);
-            if !esc_hud_shown {
-                ShowWindow(hud_hwnd, SW_HIDE);
-            }
         }
 
         // 3. Process Commands from UI
@@ -901,12 +943,12 @@ unsafe fn run_win32_thread(state: Arc<SharedEngineState>, rx: mpsc::Receiver<Bac
                 }
                 BackendCommand::SyncSettings { rebind_hotkeys } => {
                     let cfg = state.settings.lock().unwrap().clone();
+                    apply_capture_affinity_all(&slots, hud_hwnd, cfg.exclude_from_capture, &state);
                     if rebind_hotkeys {
                         register_all_hotkeys(msg_hwnd, &state, &cfg);
                     }
                     let enabled = state.is_enabled.load(Ordering::Relaxed);
                     if enabled {
-                        // Smooth concentration, RGB tint, and spotlight radius glide!
                         animator.set_concentration_target(
                             cfg.effective_target_opacity(),
                             cfg.tint.rgb_f32(),
@@ -918,132 +960,135 @@ unsafe fn run_win32_thread(state: Arc<SharedEngineState>, rx: mpsc::Receiver<Bac
                     update_tray_tip(msg_hwnd, &mut nid, tray_icon, enabled, cfg.effective_target_opacity());
                     state.request_ui_repaint();
                 }
+                BackendCommand::PreviewEscHud => {
+                    let will_exit = state.settings.lock().unwrap().esc_action == crate::config::EscHoldAction::ExitApplication;
+                    hud_ctrl.start_preview_demo(will_exit);
+                    ensure_anim_timer(msg_hwnd, &mut anim_timer_active, true);
+                }
                 BackendCommand::Shutdown => {
                     PostQuitMessage(0);
                 }
             }
         }
 
-        // 4. Watchdog: Dual-Engine 5s ESC Hold & Idle Auto-Dim
-        if msg.message == WM_TIMER && msg.wParam == TIMER_WATCHDOG_ID {
+        // 4. Watchdog: Dual-Engine ESC Emergency Exit State Machine + Idle Auto-Dim
+        let is_watchdog_tick = msg.message == WM_TIMER && msg.wParam == TIMER_WATCHDOG_ID;
+        let is_anim_tick = anim_timer_active && msg.message == WM_TIMER && msg.wParam == TIMER_ANIM_ID;
+
+        if is_watchdog_tick || is_anim_tick {
             let recording = state.is_recording_shortcut.load(Ordering::Relaxed);
             let async_esc = (GetAsyncKeyState(VK_ESCAPE) as u16 & 0x8000) != 0;
             if !async_esc {
                 HOOK_ESC_DOWN.store(false, Ordering::Relaxed);
             }
-            let esc_down = !recording && (async_esc || HOOK_ESC_DOWN.load(Ordering::Relaxed));
+            let esc_down = async_esc || HOOK_ESC_DOWN.load(Ordering::Relaxed);
+            let cfg_snap = state.settings.lock().unwrap().clone();
+            let mask_active = state.is_enabled.load(Ordering::Relaxed) || animator.current_opacity > 0.01;
 
-            if esc_down {
-                let start = *esc_down_since.get_or_insert_with(Instant::now);
-                if !esc_triggered_for_hold {
-                    let elapsed = start.elapsed().as_secs_f32();
-                    let prog = (elapsed / 5.0).clamp(0.0, 1.0);
-                    state.set_esc_hold_progress(prog);
-
-                    if elapsed >= 0.55 {
-                        let show_hud = state.settings.lock().map(|s| s.show_esc_countdown_hud).unwrap_or(true);
-                        if show_hud {
-                            esc_hud_shown = true;
-                            if let (Some(dib), Some(pri)) = (hud_dib.as_mut(), primary_monitor(&slots)) {
-                                render_hud_pill(hud_hwnd, dib, pri, Some(prog), None);
-                            }
-                        }
-                        state.request_ui_repaint();
-                    }
-
-                    if elapsed >= 5.0 {
-                        esc_triggered_for_hold = true;
-                        esc_hud_shown = false;
-                        ShowWindow(hud_hwnd, SW_HIDE);
-                        state.set_esc_hold_progress(0.0);
-
-                        let action = state.settings.lock().map(|s| s.esc_action).unwrap_or(EscHoldAction::ExitApplication);
-                        if action == EscHoldAction::DisableOverlayOnly {
-                            state.is_enabled.store(false, Ordering::Relaxed);
-                            let cfg = state.settings.lock().unwrap().clone();
-                            animator.begin_toggle_fade(0.0, cfg.tint.rgb_f32(), cfg.spotlight_radius as f32, 200);
-                            ensure_anim_timer(msg_hwnd, &mut anim_timer_active, true);
-                            state.request_ui_repaint();
-                        } else {
-                            for s in &mut slots {
-                                s.hide_all();
-                            }
-                            state.exit_requested.store(true, Ordering::Relaxed);
-                            state.request_ui_repaint();
-                            PostQuitMessage(0);
-                        }
-                    }
-                }
-            } else if esc_down_since.is_some() {
-                esc_down_since = None;
-                esc_triggered_for_hold = false;
-                state.set_esc_hold_progress(0.0);
-                if esc_hud_shown {
-                    esc_hud_shown = false;
-                    ShowWindow(hud_hwnd, SW_HIDE);
-                    state.request_ui_repaint();
-                }
-            }
-
-            // Idle auto-dim check
-            let (idle_mins, wake_on_input) = {
-                let g = state.settings.lock().unwrap();
-                (g.idle_auto_enable_minutes, g.wake_from_idle_on_input)
-            };
-            if idle_mins > 0 {
-                let idle_sec = system_idle_seconds();
-                let enabled = state.is_enabled.load(Ordering::Relaxed);
-                if !enabled && idle_sec >= (idle_mins * 60) {
-                    enabled_by_idle = true;
-                    state.is_enabled.store(true, Ordering::Relaxed);
-                    let cfg = state.settings.lock().unwrap().clone();
-                    animator.begin_toggle_fade(cfg.effective_target_opacity(), cfg.tint.rgb_f32(), cfg.spotlight_radius as f32, 850);
-                    ensure_anim_timer(msg_hwnd, &mut anim_timer_active, true);
-                    state.request_ui_repaint();
-                } else if enabled && enabled_by_idle && wake_on_input && idle_sec < 1 {
-                    enabled_by_idle = false;
-                    state.is_enabled.store(false, Ordering::Relaxed);
-                    let cfg = state.settings.lock().unwrap().clone();
-                    animator.begin_toggle_fade(0.0, cfg.tint.rgb_f32(), cfg.spotlight_radius as f32, 280);
-                    ensure_anim_timer(msg_hwnd, &mut anim_timer_active, true);
-                    state.request_ui_repaint();
-                }
-            }
-        }
-
-        // 5. High-Refresh Frame Render Tick (parks to 0Hz the instant target settles!)
-        if anim_timer_active {
-            let still_moving = animator.step();
-            let op = animator.current_opacity;
-            state.set_live_opacity(op);
-            state.set_live_rgb(animator.current_rgb);
-
-            let cfg = state.settings.lock().unwrap().clone();
-            let dragging = state.is_dragging_slider.load(Ordering::Relaxed);
-            apply_frame_to_slots(
-                &mut slots,
-                op,
-                animator.current_rgb,
-                animator.current_radius,
-                &cfg,
-                state.is_enabled.load(Ordering::Relaxed),
-                dragging,
-                &mut spotlight_lut,
+            let (esc_out, hud_frame) = hud_ctrl.tick(
+                esc_down,
+                recording,
+                mask_active,
+                cfg_snap.esc_only_when_active,
+                cfg_snap.esc_hold_seconds,
+                cfg_snap.esc_action,
+                cfg_snap.show_esc_countdown_hud,
             );
+            state.set_esc_hold_progress(esc_out.progress_0_to_1);
 
-            // Keep control window responsive above 88% while dragging or when exempt
-            let keep_ctrl_top = cfg.exempt_control_window || (dragging && op > 0.88);
-            maintain_control_z_order(keep_ctrl_top);
-
-            if state.main_window_visible.load(Ordering::Relaxed) {
+            if esc_out.trigger_disable_overlays {
+                state.is_enabled.store(false, Ordering::Relaxed);
+                enabled_by_idle = false;
+                animator.begin_toggle_fade(0.0, cfg_snap.tint.rgb_f32(), cfg_snap.spotlight_radius as f32, 240);
+                update_tray_tip(msg_hwnd, &mut nid, tray_icon, false, cfg_snap.effective_target_opacity());
+                ensure_anim_timer(msg_hwnd, &mut anim_timer_active, true);
                 state.request_ui_repaint();
             }
 
-            let need_continuous_spotlight = state.is_enabled.load(Ordering::Relaxed)
-                && cfg.mode == MaskMode::Spotlight
-                && op > 0.002;
-            if !still_moving && !need_continuous_spotlight {
-                ensure_anim_timer(msg_hwnd, &mut anim_timer_active, false);
+            if let Some(frame) = hud_frame {
+                if let (Some(dib), Some(pri)) = (hud_dib.as_mut(), primary_monitor(&slots)) {
+                    present_hud_frame(hud_hwnd, dib, pri, &frame);
+                    hud_visible_now = true;
+                }
+                ensure_anim_timer(msg_hwnd, &mut anim_timer_active, true);
+            } else if hud_visible_now {
+                ShowWindow(hud_hwnd, SW_HIDE);
+                hud_visible_now = false;
+            }
+
+            if esc_out.needs_fast_tick {
+                ensure_anim_timer(msg_hwnd, &mut anim_timer_active, true);
+                if state.main_window_visible.load(Ordering::Relaxed) {
+                    state.request_ui_repaint();
+                }
+            }
+
+            if esc_out.trigger_shutdown_app {
+                for s in &mut slots {
+                    s.hide_all();
+                }
+                ShowWindow(hud_hwnd, SW_HIDE);
+                state.exit_requested.store(true, Ordering::Relaxed);
+                state.request_ui_repaint();
+                PostQuitMessage(0);
+            }
+
+            // Idle auto-dim check (only on 45ms watchdog tick)
+            if is_watchdog_tick && cfg_snap.idle_auto_enable_minutes > 0 {
+                let idle_sec = system_idle_seconds();
+                let enabled = state.is_enabled.load(Ordering::Relaxed);
+                if !enabled && idle_sec >= (cfg_snap.idle_auto_enable_minutes * 60) {
+                    enabled_by_idle = true;
+                    state.is_enabled.store(true, Ordering::Relaxed);
+                    animator.begin_toggle_fade(
+                        cfg_snap.effective_target_opacity(),
+                        cfg_snap.tint.rgb_f32(),
+                        cfg_snap.spotlight_radius as f32,
+                        850,
+                    );
+                    ensure_anim_timer(msg_hwnd, &mut anim_timer_active, true);
+                    state.request_ui_repaint();
+                } else if enabled && enabled_by_idle && cfg_snap.wake_from_idle_on_input && idle_sec < 1 {
+                    enabled_by_idle = false;
+                    state.is_enabled.store(false, Ordering::Relaxed);
+                    animator.begin_toggle_fade(0.0, cfg_snap.tint.rgb_f32(), cfg_snap.spotlight_radius as f32, 280);
+                    ensure_anim_timer(msg_hwnd, &mut anim_timer_active, true);
+                    state.request_ui_repaint();
+                }
+            }
+
+            // 5. High-Refresh Overlay Render Tick (parks to 0Hz when both overlay & HUD settle!)
+            if anim_timer_active {
+                let still_moving = animator.step();
+                let op = animator.current_opacity;
+                state.set_live_opacity(op);
+                state.set_live_rgb(animator.current_rgb);
+
+                let dragging = state.is_dragging_slider.load(Ordering::Relaxed);
+                apply_frame_to_slots(
+                    &mut slots,
+                    op,
+                    animator.current_rgb,
+                    animator.current_radius,
+                    &cfg_snap,
+                    state.is_enabled.load(Ordering::Relaxed),
+                    dragging,
+                    &mut spotlight_lut,
+                );
+
+                let keep_ctrl_top = cfg_snap.exempt_control_window || (dragging && op > 0.88);
+                maintain_control_z_order(keep_ctrl_top);
+
+                if state.main_window_visible.load(Ordering::Relaxed) {
+                    state.request_ui_repaint();
+                }
+
+                let need_continuous_spotlight = state.is_enabled.load(Ordering::Relaxed)
+                    && cfg_snap.mode == MaskMode::Spotlight
+                    && op > 0.002;
+                if !still_moving && !need_continuous_spotlight && !esc_out.needs_fast_tick && !hud_visible_now {
+                    ensure_anim_timer(msg_hwnd, &mut anim_timer_active, false);
+                }
             }
         }
     }
@@ -1215,14 +1260,17 @@ unsafe fn apply_frame_to_slots(
 
 unsafe fn handle_hotkey_id(
     id: i32,
-    msg_hwnd: HWND,
-    hud_hwnd: HWND,
-    mut hud_dib: Option<&mut DibSurface>,
-    slots: &[NativeMonitorSlot],
     state: &Arc<SharedEngineState>,
     animator: &mut SmoothMaskAnimator,
+    hud_ctrl: &mut HudAndEmergencyController,
 ) {
     let mut cfg = state.settings.lock().unwrap().clone();
+    let capture_sub = if cfg.exclude_from_capture {
+        "对远程软件与截图工具已自动透明隐身"
+    } else {
+        "当前遮罩同步覆盖录屏与屏幕共享"
+    };
+
     match id {
         1 => {
             let next = !state.is_enabled.load(Ordering::Relaxed);
@@ -1230,10 +1278,14 @@ unsafe fn handle_hotkey_id(
             let target = if next { cfg.effective_target_opacity() } else { 0.0 };
             animator.begin_toggle_fade(target, cfg.tint.rgb_f32(), cfg.spotlight_radius as f32, cfg.fade_duration_ms);
             if cfg.show_shortcut_osd {
-                if let (Some(dib), Some(pri)) = (hud_dib.as_deref_mut(), primary_monitor(slots)) {
-                    let pct = if next { Some(cfg.effective_target_opacity() * 100.0) } else { Some(0.0) };
-                    render_hud_pill(hud_hwnd, dib, pri, None, pct);
-                    SetTimer(msg_hwnd, TIMER_HUD_HIDE_ID, 950, 0);
+                if next {
+                    hud_ctrl.show_brief_osd(
+                        "全局屏幕遮罩已启用",
+                        format!("{} · 长按 ESC {}秒退出", capture_sub, cfg.esc_hold_seconds),
+                        Some(cfg.effective_target_opacity() * 100.0),
+                    );
+                } else {
+                    hud_ctrl.show_brief_osd("全局屏幕遮罩已关闭", "物理显示屏亮度已恢复正常", None);
                 }
             }
         }
@@ -1261,10 +1313,7 @@ unsafe fn handle_hotkey_id(
                 );
             }
             if cfg.show_shortcut_osd {
-                if let (Some(dib), Some(pri)) = (hud_dib.as_deref_mut(), primary_monitor(slots)) {
-                    render_hud_pill(hud_hwnd, dib, pri, None, Some(cfg.effective_target_opacity() * 100.0));
-                    SetTimer(msg_hwnd, TIMER_HUD_HIDE_ID, 850, 0);
-                }
+                hud_ctrl.show_brief_osd("遮罩浓度平滑提升", capture_sub, Some(cfg.effective_target_opacity() * 100.0));
             }
         }
         3 => {
@@ -1287,10 +1336,7 @@ unsafe fn handle_hotkey_id(
                 );
             }
             if cfg.show_shortcut_osd {
-                if let (Some(dib), Some(pri)) = (hud_dib.as_deref_mut(), primary_monitor(slots)) {
-                    render_hud_pill(hud_hwnd, dib, pri, None, Some(cfg.effective_target_opacity() * 100.0));
-                    SetTimer(msg_hwnd, TIMER_HUD_HIDE_ID, 850, 0);
-                }
+                hud_ctrl.show_brief_osd("遮罩浓度平滑降低", capture_sub, Some(cfg.effective_target_opacity() * 100.0));
             }
         }
         4 => {
@@ -1298,6 +1344,9 @@ unsafe fn handle_hotkey_id(
             if currently_locked {
                 state.is_enabled.store(false, Ordering::Relaxed);
                 animator.begin_toggle_fade(0.0, cfg.tint.rgb_f32(), cfg.spotlight_radius as f32, cfg.fade_duration_ms);
+                if cfg.show_shortcut_osd {
+                    hud_ctrl.show_brief_osd("已解除 100% 隐私息屏锁", "物理显示屏与鼠标指针已恢复", None);
+                }
             } else {
                 cfg.mode = MaskMode::PrivacyLock;
                 *state.settings.lock().unwrap() = cfg.clone();
@@ -1306,6 +1355,13 @@ unsafe fn handle_hotkey_id(
                     hide_control_window(&state);
                 }
                 animator.begin_toggle_fade(1.0, cfg.tint.rgb_f32(), cfg.spotlight_radius as f32, cfg.fade_duration_ms.min(300));
+                if cfg.show_shortcut_osd {
+                    hud_ctrl.show_brief_osd(
+                        "100% 隐私息屏锁已激活",
+                        format!("{} · 长按 ESC {}秒退出", capture_sub, cfg.esc_hold_seconds),
+                        Some(100.0),
+                    );
+                }
             }
         }
         _ => {}

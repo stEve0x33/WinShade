@@ -2,6 +2,7 @@
 
 mod animator;
 mod config;
+mod hud;
 mod icons;
 mod ipc;
 mod platform;

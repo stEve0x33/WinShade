@@ -12,10 +12,8 @@ use ksni::blocking::TrayMethods;
 
 use crate::animator::SmoothMaskAnimator;
 use crate::config::{EscHoldAction, HotkeyBinding, MaskMode, MonitorScope, TintPreset};
-use crate::platform::{
-    build_spotlight_lut, render_hud_pill_buffer, render_spotlight_buffer, BackendCommand,
-    MonitorDesc, SharedEngineState,
-};
+use crate::hud::{render_studio_hud, HudAndEmergencyController, HudFrame, HUD_HEIGHT, HUD_WIDTH};
+use crate::platform::{build_spotlight_lut, render_spotlight_buffer, BackendCommand, MonitorDesc, SharedEngineState};
 
 #[repr(C)]
 struct XVisualInfo {
@@ -321,8 +319,8 @@ impl X11DynamicEngine {
         let mut hud_y = 600;
         for desc in mon_descs {
             if desc.is_primary {
-                hud_x = desc.x + (desc.width - 260) / 2;
-                hud_y = desc.y + desc.height - 130;
+                hud_x = desc.x + (desc.width - HUD_WIDTH) / 2;
+                hud_y = desc.y + desc.height - HUD_HEIGHT - 68;
             }
             let (win, gc) = make_overlay(desc.x, desc.y, desc.width, desc.height);
             monitors.push(LinuxMonitorWin {
@@ -335,7 +333,7 @@ impl X11DynamicEngine {
             });
         }
 
-        let (hud_win, hud_gc) = make_overlay(hud_x, hud_y, 260, 52);
+        let (hud_win, hud_gc) = make_overlay(hud_x, hud_y, HUD_WIDTH, HUD_HEIGHT);
 
         // Optional libXfixes for hardware click-through
         let xf_lib = libc::dlopen(CString::new("libXfixes.so.3").unwrap().as_ptr(), libc::RTLD_LAZY);
@@ -381,7 +379,7 @@ impl X11DynamicEngine {
             hud_win,
             hud_gc,
             hud_mapped: false,
-            hud_buf: vec![0u32; 260 * 52],
+            hud_buf: vec![0u32; (HUD_WIDTH * HUD_HEIGHT) as usize],
             x_intern_atom: sym!(lib, "XInternAtom", _),
             x_change_property: sym!(lib, "XChangeProperty", _),
             x_map_raised: sym!(lib, "XMapRaised", _),
@@ -462,18 +460,18 @@ impl X11DynamicEngine {
         }
     }
 
-    unsafe fn show_hud(&mut self, progress_arc: Option<f32>, bar_pct: Option<f32>) {
+    unsafe fn present_hud_frame(&mut self, frame: &HudFrame) {
         if !self.has_argb32 {
             return;
         }
-        render_hud_pill_buffer(&mut self.hud_buf, 260, 52, progress_arc, bar_pct);
+        render_studio_hud(&mut self.hud_buf, frame);
         self.set_wm_opacity(self.hud_win, 1.0);
         if !self.hud_mapped {
             (self.x_map_raised)(self.dpy, self.hud_win);
             self.hud_mapped = true;
         }
         let mut tmp_buf = std::mem::take(&mut self.hud_buf);
-        self.blit_argb_buffer(self.hud_win, self.hud_gc, &mut tmp_buf, 260, 52);
+        self.blit_argb_buffer(self.hud_win, self.hud_gc, &mut tmp_buf, HUD_WIDTH, HUD_HEIGHT);
         self.hud_buf = tmp_buf;
         (self.x_flush)(self.dpy);
     }
@@ -805,12 +803,10 @@ pub fn spawn(state: Arc<SharedEngineState>, tx: mpsc::Sender<BackendCommand>, rx
 
             let init_cfg = state.settings.lock().unwrap().clone();
             let mut animator = SmoothMaskAnimator::new(init_cfg.tint.rgb_f32(), init_cfg.spotlight_radius as f32);
+            let mut hud_ctrl = HudAndEmergencyController::new();
             let mut lut = [0u32; 1024];
 
-            let mut esc_since: Option<Instant> = None;
-            let mut esc_fired = false;
-            let mut esc_hud_shown = false;
-            let mut brief_hud_until: Option<Instant> = None;
+            let mut hud_visible_now = false;
             let mut enabled_by_idle = false;
             let mut prev_hk = [false; 4];
             let mut last_hk_fire = Instant::now() - Duration::from_secs(1);
@@ -820,7 +816,7 @@ pub fn spawn(state: Arc<SharedEngineState>, tx: mpsc::Sender<BackendCommand>, rx
                     && state.is_enabled.load(Ordering::Relaxed)
                     && state.settings.lock().unwrap().mode == MaskMode::Spotlight
                     && animator.current_opacity > 0.002;
-                let wait = if animator.is_animating() || active_spotlight {
+                let wait = if animator.is_animating() || active_spotlight || hud_visible_now {
                     Duration::from_millis(12)
                 } else {
                     Duration::from_millis(40)
@@ -875,14 +871,20 @@ pub fn spawn(state: Arc<SharedEngineState>, tx: mpsc::Sender<BackendCommand>, rx
                                 );
                             }
                         }
+                        BackendCommand::PreviewEscHud => {
+                            let will_exit = state.settings.lock().unwrap().esc_action == EscHoldAction::ExitApplication;
+                            hud_ctrl.start_preview_demo(will_exit);
+                        }
                         BackendCommand::Shutdown => break,
                     }
                 }
 
-                // X11 Global Hotkeys & 5-Second ESC Hold via XQueryKeymap
+                // X11 Global Hotkeys & Unified Smooth ESC Emergency Exit
+                let mut esc_down_x11 = false;
                 if let Some(api) = x11.as_mut() {
                     let keymap = api.query_keymap();
                     let recording = state.is_recording_shortcut.load(Ordering::Relaxed);
+                    esc_down_x11 = api.key_down_in_keymap(&keymap, 0xFF1B);
 
                     if !recording {
                         let mut cfg = state.settings.lock().unwrap().clone();
@@ -904,8 +906,11 @@ pub fn spawn(state: Arc<SharedEngineState>, tx: mpsc::Sender<BackendCommand>, rx
                                     cfg.fade_duration_ms,
                                 );
                                 if cfg.show_shortcut_osd {
-                                    api.show_hud(None, Some(if next { cfg.effective_target_opacity() * 100.0 } else { 0.0 }));
-                                    brief_hud_until = Some(Instant::now() + Duration::from_millis(950));
+                                    if next {
+                                        hud_ctrl.show_brief_osd("全局屏幕遮罩已启用", "Linux X11 ARGB 硬件合成", Some(cfg.effective_target_opacity() * 100.0));
+                                    } else {
+                                        hud_ctrl.show_brief_osd("全局屏幕遮罩已关闭", "屏幕亮度已恢复正常", None);
+                                    }
                                 }
                             } else if cur[1] && !prev_hk[1] {
                                 last_hk_fire = Instant::now();
@@ -920,8 +925,7 @@ pub fn spawn(state: Arc<SharedEngineState>, tx: mpsc::Sender<BackendCommand>, rx
                                     cfg.concentration_fade_ms.max(160),
                                 );
                                 if cfg.show_shortcut_osd {
-                                    api.show_hud(None, Some(cfg.effective_target_opacity() * 100.0));
-                                    brief_hud_until = Some(Instant::now() + Duration::from_millis(850));
+                                    hud_ctrl.show_brief_osd("遮罩浓度平滑提升", "Linux X11 实时生效", Some(cfg.effective_target_opacity() * 100.0));
                                 }
                             } else if cur[2] && !prev_hk[2] {
                                 last_hk_fire = Instant::now();
@@ -942,8 +946,7 @@ pub fn spawn(state: Arc<SharedEngineState>, tx: mpsc::Sender<BackendCommand>, rx
                                     );
                                 }
                                 if cfg.show_shortcut_osd {
-                                    api.show_hud(None, Some(cfg.effective_target_opacity() * 100.0));
-                                    brief_hud_until = Some(Instant::now() + Duration::from_millis(850));
+                                    hud_ctrl.show_brief_osd("遮罩浓度平滑降低", "Linux X11 实时生效", Some(cfg.effective_target_opacity() * 100.0));
                                 }
                             } else if cur[3] && !prev_hk[3] {
                                 last_hk_fire = Instant::now();
@@ -960,52 +963,6 @@ pub fn spawn(state: Arc<SharedEngineState>, tx: mpsc::Sender<BackendCommand>, rx
                             }
                         }
                         prev_hk = cur;
-                    }
-
-                    let esc_down = !recording && api.key_down_in_keymap(&keymap, 0xFF1B);
-                    if esc_down {
-                        let st = *esc_since.get_or_insert_with(Instant::now);
-                        if !esc_fired {
-                            let el = st.elapsed().as_secs_f32();
-                            let prog = (el / 5.0).clamp(0.0, 1.0);
-                            state.set_esc_hold_progress(prog);
-                            if el >= 0.55 && state.settings.lock().unwrap().show_esc_countdown_hud {
-                                esc_hud_shown = true;
-                                api.show_hud(Some(prog), None);
-                            }
-                            if el >= 5.0 {
-                                esc_fired = true;
-                                esc_hud_shown = false;
-                                api.hide_hud();
-                                state.set_esc_hold_progress(0.0);
-                                let act = state.settings.lock().unwrap().esc_action;
-                                if act == EscHoldAction::DisableOverlayOnly {
-                                    state.is_enabled.store(false, Ordering::Relaxed);
-                                    let cfg = state.settings.lock().unwrap().clone();
-                                    animator.begin_toggle_fade(0.0, cfg.tint.rgb_f32(), cfg.spotlight_radius as f32, 200);
-                                } else {
-                                    api.apply_frame(0.0, [0.0; 3], 260.0, false, false, MonitorScope::AllMonitors, &mut lut);
-                                    state.exit_requested.store(true, Ordering::Relaxed);
-                                    state.request_ui_repaint();
-                                    break;
-                                }
-                            }
-                        }
-                    } else if esc_since.is_some() {
-                        esc_since = None;
-                        esc_fired = false;
-                        state.set_esc_hold_progress(0.0);
-                        if esc_hud_shown {
-                            esc_hud_shown = false;
-                            api.hide_hud();
-                        }
-                    }
-
-                    if let Some(until) = brief_hud_until {
-                        if Instant::now() >= until && !esc_hud_shown {
-                            brief_hud_until = None;
-                            api.hide_hud();
-                        }
                     }
 
                     // Linux XScreenSaver Idle Auto-Dim
@@ -1029,6 +986,43 @@ pub fn spawn(state: Arc<SharedEngineState>, tx: mpsc::Sender<BackendCommand>, rx
                             }
                         }
                     }
+                }
+
+                // Unified Smooth ESC & Studio HUD Tick
+                let cfg_snap = state.settings.lock().unwrap().clone();
+                let mask_active = state.is_enabled.load(Ordering::Relaxed) || animator.current_opacity > 0.01;
+                let (esc_out, hud_frame) = hud_ctrl.tick(
+                    esc_down_x11,
+                    state.is_recording_shortcut.load(Ordering::Relaxed),
+                    mask_active,
+                    cfg_snap.esc_only_when_active,
+                    cfg_snap.esc_hold_seconds,
+                    cfg_snap.esc_action,
+                    cfg_snap.show_esc_countdown_hud,
+                );
+                state.set_esc_hold_progress(esc_out.progress_0_to_1);
+
+                if esc_out.trigger_disable_overlays {
+                    state.is_enabled.store(false, Ordering::Relaxed);
+                    enabled_by_idle = false;
+                    animator.begin_toggle_fade(0.0, cfg_snap.tint.rgb_f32(), cfg_snap.spotlight_radius as f32, 240);
+                    state.request_ui_repaint();
+                }
+
+                if let Some(api) = x11.as_mut() {
+                    if let Some(frame) = hud_frame {
+                        api.present_hud_frame(&frame);
+                        hud_visible_now = true;
+                    } else if hud_visible_now {
+                        api.hide_hud();
+                        hud_visible_now = false;
+                    }
+                }
+
+                if esc_out.trigger_shutdown_app {
+                    state.exit_requested.store(true, Ordering::Relaxed);
+                    state.request_ui_repaint();
+                    break;
                 }
 
                 // Advance smooth animator (serves both X11 hardware engine & Pure Wayland viewport fallback!)

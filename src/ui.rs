@@ -146,9 +146,10 @@ impl WinShadeApp {
                 let mon_cnt = self.backend.state.monitors.lock().map(|m| m.len()).unwrap_or(0);
                 let hk_ok = self.backend.state.hotkey_status.lock().map(|a| a.iter().filter(|&&x| x).count()).unwrap_or(0);
                 let esc_ok = self.backend.state.esc_hook_ready.load(Ordering::Relaxed);
+                let cap_ok = self.backend.state.capture_exclusion_active.load(Ordering::Relaxed);
                 let report = format!(
-                    "RUST_SELF_TEST_OK|Monitors={}|Hotkeys={}/4|EscHook={}|AllPersonasRendered=True",
-                    mon_cnt, hk_ok, esc_ok
+                    "RUST_SELF_TEST_OK|Monitors={}|Hotkeys={}/4|EscHook={}|CaptureExclusion={}|AllPersonasRendered=True",
+                    mon_cnt, hk_ok, esc_ok, cap_ok
                 );
                 let _ = std::fs::write(AppSettings::config_dir().join("rust-selftest.log"), report);
                 self.backend.send(BackendCommand::Shutdown);
@@ -722,10 +723,14 @@ impl WinShadeApp {
                         );
 
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new("渐变开关：").size(11.5).color(pal.text_tertiary));
                             for cap in cfg.toggle_hotkey.keycap_parts(pal.os) {
                                 paint_keycap_badge(ui, &cap, pal);
+                            }
+                            if self.backend.state.capture_exclusion_active.load(Ordering::Relaxed) {
+                                ui.add_space(6.0);
+                                paint_status_chip(ui, "✓ 远程/截图已隐身", Color32::from_rgb(52, 211, 153));
                             }
                         });
                     });
@@ -949,9 +954,28 @@ impl WinShadeApp {
         let mut next_radius = cfg.spotlight_radius as f32;
         let mut next_tint = cfg.tint;
         let mut next_mon = cfg.monitor_target;
+        let mut next_exclude_capture = cfg.exclude_from_capture;
         let mut next_block = cfg.block_input_in_privacy_lock;
         let mut next_exempt = cfg.exempt_control_window;
         let dirty = Cell::new(false);
+
+        let capture_sub = if cfg!(target_os = "windows") {
+            if self.backend.state.capture_exclusion_active.load(Ordering::Relaxed) {
+                "✓ Windows DWM 硬件级豁免已激活 (WDA_EXCLUDEFROMCAPTURE) — ToDesk / 向日葵 / RustDesk / Parsec / Snipaste / 微信截图 / OBS 均保持原画亮度"
+            } else if next_exclude_capture {
+                "仅在物理显示器呈现暗色遮罩，对远程控制软件、截图工具与录屏软件完全隐身"
+            } else {
+                "已关闭捕获豁免：当前远程桌面、屏幕共享与截图同样会被暗色遮罩覆盖"
+            }
+        } else if cfg!(target_os = "macos") {
+            if next_exclude_capture {
+                "✓ macOS WindowServer 捕获豁免已启用 (NSWindowSharingNone) — 物理屏变暗而远程与截图保持原画"
+            } else {
+                "已关闭捕获豁免：当前屏幕共享与截图同样包含暗色遮罩"
+            }
+        } else {
+            "Linux 合成器暂未提供全局窗口捕获豁免，可通过 CLI 命令 winshade --off 联动截图快捷键"
+        };
 
         let mon_summary = {
             let mons = self.backend.state.monitors.lock().unwrap();
@@ -1063,6 +1087,21 @@ impl WinShadeApp {
             pal,
             vec![
                 Box::new(|ui, icons, pal| {
+                    setting_row(
+                        ui,
+                        icons,
+                        UiIcon::DisplayPrivacy,
+                        "对远程控制与截图/录屏工具透明隐身（仅物理显示屏变暗）",
+                        capture_sub,
+                        pal,
+                        |ui| {
+                            if paint_fluent_switch(ui, ctx, Id::NULL.with("sw_ex_cap"), &mut next_exclude_capture, pal) {
+                                dirty.set(true);
+                            }
+                        },
+                    );
+                }),
+                Box::new(|ui, icons, pal| {
                     setting_row(ui, icons, UiIcon::Monitors, "多显示器覆盖范围", &mon_summary, pal, |ui| {
                         if paint_segmented_pills(
                             ui,
@@ -1118,6 +1157,7 @@ impl WinShadeApp {
                 g.spotlight_radius = next_radius.round() as u32;
                 g.tint = next_tint;
                 g.monitor_target = next_mon;
+                g.exclude_from_capture = next_exclude_capture;
                 g.block_input_in_privacy_lock = next_block;
                 g.exempt_control_window = next_exempt;
                 g.save();
@@ -1128,38 +1168,80 @@ impl WinShadeApp {
 
     fn page_hotkeys_safety(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: &PersonaPalette, cfg: &AppSettings) {
         let mut next_esc_act = cfg.esc_action;
+        let mut next_esc_secs = cfg.esc_hold_seconds;
+        let mut next_esc_only_active = cfg.esc_only_when_active;
         let mut next_esc_hud = cfg.show_esc_countdown_hud;
         let mut next_osd = cfg.show_shortcut_osd;
         let mut dirty = false;
+        let mut trigger_preview_hud = false;
 
-        // Highlighted ESC 5s Safety Banner
+        // Highlighted ESC Safety & Studio Glass HUD Banner
         egui::Frame::NONE
             .fill(pal.hero_bg)
             .stroke(Stroke::new(1.0, pal.hero_border))
             .corner_radius(CornerRadius::same(pal.card_radius))
-            .inner_margin(Margin::symmetric(18, 14))
+            .inner_margin(Margin::symmetric(18, 15))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     self.icons.paint(ui, UiIcon::ShieldCheck, 22.0, Color32::from_rgb(52, 211, 153));
                     ui.add_space(8.0);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("长按 ESC 5 秒硬件级紧急退出保障").size(14.0).strong().color(pal.text_primary));
+                        ui.set_max_width((ui.available_width() - 134.0).max(160.0));
                         ui.label(
-                            RichText::new("采用底层钩子 + 物理按键状态双引擎直读（无视提权焦点与全黑锁定）。日常短按 ESC 完全无感；连续按住满 5 秒立即触发安全恢复。")
+                            RichText::new(format!("长按 ESC {} 秒硬件级紧急退出与流光浮窗", next_esc_secs))
+                                .size(14.5)
+                                .strong()
+                                .color(pal.text_primary),
+                        );
+                        ui.label(
+                            RichText::new("底层钩子 + 硬件按键双引擎守护；0.38s 内短按完全无感，提前松开平滑回弹取消，达成时翡翠绿 ✓ 确认并柔和淡出遮罩。")
                                 .size(11.5)
                                 .color(pal.text_secondary),
                         );
                     });
+                    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                        if paint_secondary_button(ui, "预览浮窗效果", 116.0, pal) {
+                            trigger_preview_hud = true;
+                        }
+                    });
                 });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("按住满 5 秒后执行动作").size(12.5).color(pal.text_primary));
+                    ui.label(RichText::new("长按 ESC 触发时长").size(12.5).color(pal.text_primary));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if paint_segmented_pills(
+                            ui,
+                            &[("3 秒", 3u32), ("5 秒（默认）", 5u32), ("8 秒", 8u32)],
+                            &mut next_esc_secs,
+                            pal,
+                        ) {
+                            dirty = true;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("防误触生效范围").size(12.5).color(pal.text_primary));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if paint_segmented_pills(
+                            ui,
+                            &[("仅遮罩启用时（推荐）", true), ("全局任意时刻", false)],
+                            &mut next_esc_only_active,
+                            pal,
+                        ) {
+                            dirty = true;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("按住满时长后执行动作").size(12.5).color(pal.text_primary));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if paint_segmented_pills(
                             ui,
                             &[
-                                ("清除遮罩并退出程序", EscHoldAction::ExitApplication),
-                                ("仅渐变关闭遮罩", EscHoldAction::DisableOverlayOnly),
+                                ("平滑清除并退出程序", EscHoldAction::ExitApplication),
+                                ("仅平滑解除遮罩", EscHoldAction::DisableOverlayOnly),
                             ],
                             &mut next_esc_act,
                             pal,
@@ -1170,7 +1252,7 @@ impl WinShadeApp {
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("按住超过 0.6 秒时显示环形倒计时浮窗").size(12.5).color(pal.text_primary));
+                    ui.label(RichText::new("显示流光玻璃态环形倒计时浮窗（冰青→琥珀→翡翠确认）").size(12.5).color(pal.text_primary));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if paint_fluent_switch(ui, ctx, Id::NULL.with("sw_esc_hud"), &mut next_esc_hud, pal) {
                             dirty = true;
@@ -1281,9 +1363,14 @@ impl WinShadeApp {
         if dirty {
             let mut g = self.backend.state.settings.lock().unwrap();
             g.esc_action = next_esc_act;
+            g.esc_hold_seconds = next_esc_secs;
+            g.esc_only_when_active = next_esc_only_active;
             g.show_esc_countdown_hud = next_esc_hud;
             g.show_shortcut_osd = next_osd;
             g.save();
+        }
+        if trigger_preview_hud {
+            self.backend.send(BackendCommand::PreviewEscHud);
         }
     }
 
@@ -1464,6 +1551,10 @@ impl WinShadeApp {
 
     fn paint_esc_sidebar_card(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: &PersonaPalette) {
         let prog = self.backend.state.esc_hold_progress();
+        let (hold_secs, only_active) = {
+            let g = self.backend.state.settings.lock().unwrap();
+            (g.esc_hold_seconds, g.esc_only_when_active)
+        };
         egui::Frame::NONE
             .fill(pal.card_bg)
             .stroke(Stroke::new(1.0, if prog > 0.02 { pal.accent } else { pal.card_border }))
@@ -1473,18 +1564,19 @@ impl WinShadeApp {
                 ui.horizontal(|ui| {
                     self.icons.paint(ui, UiIcon::ShieldCheck, 15.0, Color32::from_rgb(52, 211, 153));
                     let title = if prog > 0.05 {
-                        format!("正在退出 {:.1}s", (5.0 * (1.0 - prog)).max(0.0))
+                        format!("正在退出 {:.1}s", (hold_secs as f32 * (1.0 - prog)).max(0.0))
                     } else {
-                        "ESC 5 秒逃生已就绪".to_string()
+                        format!("ESC {} 秒逃生已就绪", hold_secs)
                     };
                     ui.label(RichText::new(title).size(11.5).strong().color(pal.text_primary));
                 });
                 ui.add_space(2.0);
-                ui.label(
-                    RichText::new("任意时刻长按 ESC 满 5 秒强制恢复屏幕。")
-                        .size(10.5)
-                        .color(pal.text_secondary),
-                );
+                let sub = if only_active {
+                    format!("遮罩开启时长按 ESC 满 {} 秒恢复屏幕。", hold_secs)
+                } else {
+                    format!("任意时刻长按 ESC 满 {} 秒强制恢复。", hold_secs)
+                };
+                ui.label(RichText::new(sub).size(10.5).color(pal.text_secondary));
                 let _ = ctx;
             });
     }
@@ -1872,6 +1964,24 @@ fn paint_recorder_button(ui: &mut Ui, text: &str, recording: bool, pal: &Persona
         if recording { pal.accent } else { pal.text_primary },
     );
     resp.clicked()
+}
+
+fn paint_status_chip(ui: &mut Ui, text: &str, color: Color32) {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(10.5), color);
+    let sz = Vec2::new(galley.size().x + 14.0, 20.0);
+    let (r, _) = ui.allocate_exact_size(sz, Sense::hover());
+    ui.painter().rect(
+        r,
+        CornerRadius::same(10),
+        color.gamma_multiply(0.14),
+        Stroke::new(1.0, color.gamma_multiply(0.45)),
+        StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        Pos2::new(r.center().x - galley.size().x * 0.5, r.center().y - galley.size().y * 0.5),
+        galley,
+        color,
+    );
 }
 
 fn paint_keycap_badge(ui: &mut Ui, text: &str, pal: &PersonaPalette) {

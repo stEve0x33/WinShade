@@ -23,9 +23,9 @@ if [ "$OS_NAME" = "Darwin" ]; then
     <key>CFBundleIdentifier</key>
     <string>com.winshade.rust</string>
     <key>CFBundleVersion</key>
-    <string>2.0.0</string>
+    <string>2.2.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.0.0</string>
+    <string>2.2.0</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>

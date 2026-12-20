@@ -10,10 +10,8 @@ use std::time::{Duration, Instant};
 
 use crate::animator::SmoothMaskAnimator;
 use crate::config::{EscHoldAction, HotkeyBinding, MaskMode, MonitorScope, TintPreset};
-use crate::platform::{
-    build_spotlight_lut, render_hud_pill_buffer, render_spotlight_buffer, BackendCommand,
-    MonitorDesc, SharedEngineState,
-};
+use crate::hud::{render_studio_hud, HudAndEmergencyController, HudFrame, HUD_HEIGHT, HUD_WIDTH};
+use crate::platform::{build_spotlight_lut, render_spotlight_buffer, BackendCommand, MonitorDesc, SharedEngineState};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -399,14 +397,33 @@ unsafe fn is_binding_pressed_macos(b: &HotkeyBinding) -> bool {
     ctrl == b.ctrl && alt == b.alt && shift == b.shift && meta == b.meta
 }
 
-fn dispatch_hud_update(progress_arc: Option<f32>, bar_pct: Option<f32>, hide: bool) {
-    let buf_opt = if hide {
-        None
-    } else {
-        let mut buf = vec![0u32; 260 * 52];
-        render_hud_pill_buffer(&mut buf, 260, 52, progress_arc, bar_pct);
-        Some(buf)
-    };
+fn dispatch_macos_sharing_type(exclude_from_capture: bool, state: &Arc<SharedEngineState>) {
+    state
+        .capture_exclusion_active
+        .store(exclude_from_capture, Ordering::Relaxed);
+    let sharing_type: usize = if exclude_from_capture { 0 } else { 1 }; // NSWindowSharingNone = 0, ReadOnly = 1
+    run_on_main_thread(move || unsafe {
+        let Some(store) = MAIN_WINDOWS.get() else { return };
+        let Ok(guard) = store.lock() else { return };
+        type MsgUsize = unsafe extern "C" fn(*mut c_void, *mut c_void, usize);
+        let send_usize: MsgUsize = std::mem::transmute(objc_msgSend as *const ());
+        for (_, sp) in &guard.overlays {
+            if !sp.0.is_null() {
+                send_usize(sp.0, sel("setSharingType:"), sharing_type);
+            }
+        }
+        if !guard.hud.0.is_null() {
+            send_usize(guard.hud.0, sel("setSharingType:"), sharing_type);
+        }
+    });
+}
+
+fn dispatch_hud_frame(frame_opt: Option<&HudFrame>) {
+    let buf_opt = frame_opt.map(|frame| {
+        let mut buf = vec![0u32; (HUD_WIDTH * HUD_HEIGHT) as usize];
+        render_studio_hud(&mut buf, frame);
+        buf
+    });
 
     run_on_main_thread(move || unsafe {
         let Some(store) = MAIN_WINDOWS.get() else { return };
@@ -423,7 +440,7 @@ fn dispatch_hud_update(progress_arc: Option<f32>, bar_pct: Option<f32>, hide: bo
         let send_f64: MsgF64 = std::mem::transmute(objc_msgSend as *const ());
 
         if let Some(pixels) = buf_opt {
-            let cg = create_cg_image_from_argb(pixels, 260, 52);
+            let cg = create_cg_image_from_argb(pixels, HUD_WIDTH as usize, HUD_HEIGHT as usize);
             if !cg.is_null() {
                 let view = send_ptr(hud, sel("contentView"));
                 let layer = if !view.is_null() { send_ptr(view, sel("layer")) } else { null_mut() };
@@ -455,7 +472,7 @@ pub fn spawn(state: Arc<SharedEngineState>, tx: mpsc::Sender<BackendCommand>, rx
         let mut overlays = Vec::with_capacity(displays_for_main.len());
         let mut hud_rect = CGRect {
             origin: CGPoint { x: 400.0, y: 120.0 },
-            size: CGSize { width: 260.0, height: 52.0 },
+            size: CGSize { width: HUD_WIDTH as f64, height: HUD_HEIGHT as f64 },
         };
         for d in displays_for_main {
             // Convert CG top-left origin -> AppKit bottom-left origin
@@ -467,10 +484,10 @@ pub fn spawn(state: Arc<SharedEngineState>, tx: mpsc::Sender<BackendCommand>, rx
             if d.is_primary {
                 hud_rect = CGRect {
                     origin: CGPoint {
-                        x: d.x as f64 + (d.width as f64 - 260.0) * 0.5,
-                        y: ak_y + 92.0,
+                        x: d.x as f64 + (d.width as f64 - HUD_WIDTH as f64) * 0.5,
+                        y: ak_y + 72.0,
                     },
-                    size: CGSize { width: 260.0, height: 52.0 },
+                    size: CGSize { width: HUD_WIDTH as f64, height: HUD_HEIGHT as f64 },
                 };
             }
             let win = create_ns_overlay_window(rect, false);
@@ -492,13 +509,12 @@ pub fn spawn(state: Arc<SharedEngineState>, tx: mpsc::Sender<BackendCommand>, rx
             }
 
             let init_cfg = state.settings.lock().unwrap().clone();
+            dispatch_macos_sharing_type(init_cfg.exclude_from_capture, &state);
             let mut animator = SmoothMaskAnimator::new(init_cfg.tint.rgb_f32(), init_cfg.spotlight_radius as f32);
+            let mut hud_ctrl = HudAndEmergencyController::new();
             let mut lut = [0u32; 1024];
 
-            let mut esc_since: Option<Instant> = None;
-            let mut esc_fired = false;
-            let mut esc_hud_shown = false;
-            let mut brief_hud_until: Option<Instant> = None;
+            let mut hud_visible_now = false;
             let mut cursor_hidden = false;
             let mut enabled_by_idle = false;
             let mut prev_hk = [false; 4];
@@ -508,7 +524,7 @@ pub fn spawn(state: Arc<SharedEngineState>, tx: mpsc::Sender<BackendCommand>, rx
                 let active_spotlight = state.is_enabled.load(Ordering::Relaxed)
                     && state.settings.lock().unwrap().mode == MaskMode::Spotlight
                     && animator.current_opacity > 0.002;
-                let wait = if animator.is_animating() || active_spotlight {
+                let wait = if animator.is_animating() || active_spotlight || hud_visible_now {
                     Duration::from_millis(12)
                 } else {
                     Duration::from_millis(35)
@@ -553,8 +569,9 @@ pub fn spawn(state: Arc<SharedEngineState>, tx: mpsc::Sender<BackendCommand>, rx
                             animator.begin_toggle_fade(1.0, cfg.tint.rgb_f32(), cfg.spotlight_radius as f32, cfg.fade_duration_ms.min(300));
                         }
                         BackendCommand::SyncSettings { .. } => {
+                            let cfg = state.settings.lock().unwrap().clone();
+                            dispatch_macos_sharing_type(cfg.exclude_from_capture, &state);
                             if state.is_enabled.load(Ordering::Relaxed) {
-                                let cfg = state.settings.lock().unwrap().clone();
                                 animator.set_concentration_target(
                                     cfg.effective_target_opacity(),
                                     cfg.tint.rgb_f32(),
@@ -562,6 +579,10 @@ pub fn spawn(state: Arc<SharedEngineState>, tx: mpsc::Sender<BackendCommand>, rx
                                     cfg.concentration_fade_ms,
                                 );
                             }
+                        }
+                        BackendCommand::PreviewEscHud => {
+                            let will_exit = state.settings.lock().unwrap().esc_action == EscHoldAction::ExitApplication;
+                            hud_ctrl.start_preview_demo(will_exit);
                         }
                         BackendCommand::Shutdown => break,
                     }
@@ -577,6 +598,11 @@ pub fn spawn(state: Arc<SharedEngineState>, tx: mpsc::Sender<BackendCommand>, rx
                         is_binding_pressed_macos(&cfg.privacy_blackout_hotkey),
                     ];
                     if last_hk_fire.elapsed() > Duration::from_millis(200) {
+                        let cap_sub = if cfg.exclude_from_capture {
+                            "对远程桌面与截图工具已隐身"
+                        } else {
+                            "当前遮罩同步覆盖录屏与共享"
+                        };
                         if cur[0] && !prev_hk[0] {
                             last_hk_fire = Instant::now();
                             let next = !state.is_enabled.load(Ordering::Relaxed);
@@ -588,8 +614,11 @@ pub fn spawn(state: Arc<SharedEngineState>, tx: mpsc::Sender<BackendCommand>, rx
                                 cfg.fade_duration_ms,
                             );
                             if cfg.show_shortcut_osd {
-                                dispatch_hud_update(None, Some(if next { cfg.effective_target_opacity() * 100.0 } else { 0.0 }), false);
-                                brief_hud_until = Some(Instant::now() + Duration::from_millis(950));
+                                if next {
+                                    hud_ctrl.show_brief_osd("全局屏幕遮罩已启用", cap_sub, Some(cfg.effective_target_opacity() * 100.0));
+                                } else {
+                                    hud_ctrl.show_brief_osd("全局屏幕遮罩已关闭", "屏幕亮度已恢复正常", None);
+                                }
                             }
                         } else if cur[1] && !prev_hk[1] {
                             last_hk_fire = Instant::now();
@@ -604,8 +633,7 @@ pub fn spawn(state: Arc<SharedEngineState>, tx: mpsc::Sender<BackendCommand>, rx
                                 cfg.concentration_fade_ms.max(160),
                             );
                             if cfg.show_shortcut_osd {
-                                dispatch_hud_update(None, Some(cfg.effective_target_opacity() * 100.0), false);
-                                brief_hud_until = Some(Instant::now() + Duration::from_millis(850));
+                                hud_ctrl.show_brief_osd("遮罩浓度平滑提升", cap_sub, Some(cfg.effective_target_opacity() * 100.0));
                             }
                         } else if cur[2] && !prev_hk[2] {
                             last_hk_fire = Instant::now();
@@ -626,8 +654,7 @@ pub fn spawn(state: Arc<SharedEngineState>, tx: mpsc::Sender<BackendCommand>, rx
                                 );
                             }
                             if cfg.show_shortcut_osd {
-                                dispatch_hud_update(None, Some(cfg.effective_target_opacity() * 100.0), false);
-                                brief_hud_until = Some(Instant::now() + Duration::from_millis(850));
+                                hud_ctrl.show_brief_osd("遮罩浓度平滑降低", cap_sub, Some(cfg.effective_target_opacity() * 100.0));
                             }
                         } else if cur[3] && !prev_hk[3] {
                             last_hk_fire = Instant::now();
@@ -646,50 +673,40 @@ pub fn spawn(state: Arc<SharedEngineState>, tx: mpsc::Sender<BackendCommand>, rx
                     prev_hk = cur;
                 }
 
-                // 2. 5-Second Physical ESC Hold Watchdog (kVK_Escape = 0x35)
-                let esc_down = !state.is_recording_shortcut.load(Ordering::Relaxed) && CGEventSourceKeyState(1, 0x35);
-                if esc_down {
-                    let st = *esc_since.get_or_insert_with(Instant::now);
-                    if !esc_fired {
-                        let el = st.elapsed().as_secs_f32();
-                        let prog = (el / 5.0).clamp(0.0, 1.0);
-                        state.set_esc_hold_progress(prog);
-                        if el >= 0.55 && state.settings.lock().unwrap().show_esc_countdown_hud {
-                            esc_hud_shown = true;
-                            dispatch_hud_update(Some(prog), None, false);
-                        }
-                        if el >= 5.0 {
-                            esc_fired = true;
-                            esc_hud_shown = false;
-                            dispatch_hud_update(None, None, true);
-                            state.set_esc_hold_progress(0.0);
-                            let act = state.settings.lock().unwrap().esc_action;
-                            if act == EscHoldAction::DisableOverlayOnly {
-                                state.is_enabled.store(false, Ordering::Relaxed);
-                                let cfg = state.settings.lock().unwrap().clone();
-                                animator.begin_toggle_fade(0.0, cfg.tint.rgb_f32(), cfg.spotlight_radius as f32, 200);
-                            } else {
-                                state.exit_requested.store(true, Ordering::Relaxed);
-                                state.request_ui_repaint();
-                                break;
-                            }
-                        }
-                    }
-                } else if esc_since.is_some() {
-                    esc_since = None;
-                    esc_fired = false;
-                    state.set_esc_hold_progress(0.0);
-                    if esc_hud_shown {
-                        esc_hud_shown = false;
-                        dispatch_hud_update(None, None, true);
-                    }
+                // 2. Unified Smooth ESC Emergency Exit & Studio HUD State Machine
+                let esc_down = CGEventSourceKeyState(1, 0x35);
+                let cfg_snap = state.settings.lock().unwrap().clone();
+                let mask_active = state.is_enabled.load(Ordering::Relaxed) || animator.current_opacity > 0.01;
+                let (esc_out, hud_frame) = hud_ctrl.tick(
+                    esc_down,
+                    state.is_recording_shortcut.load(Ordering::Relaxed),
+                    mask_active,
+                    cfg_snap.esc_only_when_active,
+                    cfg_snap.esc_hold_seconds,
+                    cfg_snap.esc_action,
+                    cfg_snap.show_esc_countdown_hud,
+                );
+                state.set_esc_hold_progress(esc_out.progress_0_to_1);
+
+                if esc_out.trigger_disable_overlays {
+                    state.is_enabled.store(false, Ordering::Relaxed);
+                    enabled_by_idle = false;
+                    animator.begin_toggle_fade(0.0, cfg_snap.tint.rgb_f32(), cfg_snap.spotlight_radius as f32, 240);
+                    state.request_ui_repaint();
                 }
 
-                if let Some(until) = brief_hud_until {
-                    if Instant::now() >= until && !esc_hud_shown {
-                        brief_hud_until = None;
-                        dispatch_hud_update(None, None, true);
-                    }
+                if let Some(frame) = hud_frame {
+                    dispatch_hud_frame(Some(&frame));
+                    hud_visible_now = true;
+                } else if hud_visible_now {
+                    dispatch_hud_frame(None);
+                    hud_visible_now = false;
+                }
+
+                if esc_out.trigger_shutdown_app {
+                    state.exit_requested.store(true, Ordering::Relaxed);
+                    state.request_ui_repaint();
+                    break;
                 }
 
                 // 3. macOS Idle Auto-Dim
